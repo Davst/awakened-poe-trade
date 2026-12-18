@@ -1,0 +1,159 @@
+name: Sync upstream
+on:
+  schedule:
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+
+concurrency: upstream-release
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.repository == 'Davst/awakened-poe-trade' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+      tag: ${{ steps.merge.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          repo=SnosMe/awakened-poe-trade
+          tag=$(gh api repos/$repo/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --no-tags https://github.com/$repo.git "refs/tags/$tag:refs/tags/$tag"
+          if git merge-base --is-ancestor "$tag" HEAD; then
+            echo "Already includes $tag"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! python3 .github/sync.py "$tag"; then
+            branch=review/$tag
+            git merge --abort || true
+            git switch --detach "$tag"
+            git restore --source="$GITHUB_SHA" --staged --worktree .github
+            git commit --allow-empty -m "Keep fork workflows for $tag review"
+            if ! git ls-remote --exit-code origin "refs/heads/$branch"; then
+              git push origin HEAD:refs/heads/$branch
+            fi
+            gh pr create --head "$branch" --base master --draft --title "Resolve upstream $tag" --body "Manual merge required. Resolve conflicts and prepare the fork version before releasing manually."
+            exit 1
+          fi
+          git push origin HEAD:refs/heads/candidate/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag-dav.1" >> "$GITHUB_OUTPUT"
+
+
+  renderer:
+    needs: sync
+    if: needs.sync.outputs.sha != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+        working-directory: ./renderer
+      - run: node --test main/build/upstream-version.test.mjs main/build/app-tray-menu.test.mjs
+      - run: npm run make-index-files
+        working-directory: ./renderer
+      - run: npm run lint
+        working-directory: ./renderer
+      - run: npm run build
+        working-directory: ./renderer
+      - uses: actions/upload-artifact@v7
+        with:
+          name: renderer-dist
+          path: ./renderer/dist
+          retention-days: 1
+
+  package:
+    needs: [sync, renderer]
+    strategy:
+      matrix:
+        os: [windows-2022, ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: renderer-dist
+          path: ./renderer/dist
+      - run: npm ci
+        working-directory: ./main
+      - run: npm run build
+        working-directory: ./main
+      - run: npm run package -- -p never
+        working-directory: ./main
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.os }}
+          retention-days: 2
+          if-no-files-found: error
+          path: |
+            main/dist/*.exe
+            main/dist/*.blockmap
+            main/dist/*.AppImage
+            main/dist/*.dmg
+            main/dist/latest*.yml
+
+  publish:
+    needs: [sync, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: assets
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sync.outputs.tag }}
+          SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          set -eu
+          ruby .github/verify.rb
+          git fetch origin master
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" "$SHA"
+          if gh release view "$TAG" --json isDraft --jq .isDraft > draft; then
+            grep -qx true draft
+            gh release upload "$TAG" assets/* --clobber
+          else
+            gh release create "$TAG" assets/* --draft --target "$SHA" --title "$TAG" --notes "Includes https://github.com/SnosMe/awakened-poe-trade/releases/tag/${TAG%-dav.1}"
+          fi
+          gh release view "$TAG" --json assets --jq '.assets[] | [.name,.digest] | @tsv' > hashes
+          for file in assets/*; do
+            grep -Fx "$(basename "$file")"$'\t'"sha256:$(sha256sum "$file" | cut -d' ' -f1)" hashes
+          done
+          git push --atomic origin "$SHA:refs/heads/master" "$SHA:refs/tags/$TAG"
+          gh release edit "$TAG" --draft=false --prerelease=false --latest
+          test "$(gh api repos/$GITHUB_REPOSITORY/releases/latest --jq .tag_name)" = "$TAG"
+          git push origin --delete candidate/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
+
