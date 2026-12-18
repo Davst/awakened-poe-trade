@@ -138,6 +138,9 @@ jobs:
           SHA: ${{ needs.sync.outputs.sha }}
         run: |
           set -eu
+          for file in assets/*" "*; do
+            if [[ -f "$file" ]]; then mv "$file" "${file// /-}"; fi
+          done
           ruby .github/verify.rb
           git fetch origin master
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
@@ -156,4 +159,3 @@ jobs:
           gh release edit "$TAG" --draft=false --prerelease=false --latest
           test "$(gh api repos/$GITHUB_REPOSITORY/releases/latest --jq .tag_name)" = "$TAG"
           git push origin --delete candidate/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
-
